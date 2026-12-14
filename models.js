@@ -1,4 +1,4 @@
-/* Prono Foot : 10 modèles de prédiction de score exact.
+/* Prono Foot : 10 modèles (+1 en mode RNG) de prédiction de score exact.
    JavaScript pur, aucune dépendance. Fonctionne dans le navigateur et dans Node (tests). */
 (function (root) {
   'use strict';
@@ -50,6 +50,57 @@
     means.forEach((m, i) => poisson(m).forEach((v, k) => { p[k] += v * weights[i] / tot; }));
     return p;
   }
+  function nbDisp(own, opp) { // paramètre r de la binomiale négative estimé sur l'échantillon récent
+    const s = own.concat(opp), m = mean(s), v = variance(s);
+    return v > m + 0.05 ? clamp(m * m / (v - m), 1.5, 40) : 40;
+  }
+  // Weibull count (McShane et al. 2008), forme c ; lambda calé pour que la moyenne = target
+  function weibullCount(target, c) {
+    target = Math.max(target, 0.05);
+    const J = 70, NN = 30, G = j => Math.exp(lgamma(j + 1));
+    // alpha[n][j]
+    const al = [[]];
+    for (let j = 0; j <= J; j++) al[0][j] = Math.exp(lgamma(c * j + 1) - lgamma(j + 1));
+    for (let n = 1; n <= NN; n++) {
+      al[n] = [];
+      for (let j = n; j <= J; j++) {
+        let s = 0;
+        for (let m = n - 1; m <= j - 1; m++) s += al[n - 1][m] * Math.exp(lgamma(c * j - c * m + 1) - lgamma(j - m + 1));
+        al[n][j] = s;
+      }
+    }
+    const pmf = lam => {
+      const p = [], ll = Math.log(lam);
+      for (let n = 0; n <= NN; n++) {
+        let s = 0;
+        for (let j = n; j <= J; j++) s += ((j + n) % 2 ? -1 : 1) * Math.exp(j * ll + Math.log(al[n][j]) - lgamma(c * j + 1));
+        p[n] = Math.max(0, s);
+      }
+      const z = sum(p); return p.map(v => v / z);
+    };
+    let lo = -6, hi = 3;
+    for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2, p = pmf(Math.exp(mid)); if (sum(p.map((v, k) => v * k)) < target) lo = mid; else hi = mid; }
+    return pmf(Math.exp((lo + hi) / 2)).slice(0, MAXG + 1);
+  }
+  // copule de Frank sur deux lois marginales discrètes
+  function frank(pa, pb, th) {
+    const cdf = p => { const z = sum(p); let c = 0; return p.map(v => (c += v / z)); };
+    const Fa = cdf(pa), Fb = cdf(pb), den = Math.exp(-th) - 1;
+    const C = (u, v) => u <= 0 || v <= 0 ? 0 : -Math.log(1 + (Math.exp(-th * u) - 1) * (Math.exp(-th * v) - 1) / den) / th;
+    return pa.map((_, x) => pb.map((_, y) => Math.max(0,
+      C(Fa[x], Fb[y]) - C(x ? Fa[x - 1] : 0, Fb[y]) - C(Fa[x], y ? Fb[y - 1] : 0) + C(x ? Fa[x - 1] : 0, y ? Fb[y - 1] : 0))));
+  }
+  // Hurdle Poisson : P(0) = pi0, sinon Poisson tronqué en 0, moyenne totale = target
+  function hurdle(target, pi0) {
+    target = Math.max(target, 0.05);
+    const m = mu => (1 - pi0) * mu / (1 - Math.exp(-mu));
+    if (1 - pi0 > target * 0.97) pi0 = 1 - target * 0.97; // attaque très faible : il faut plus de matchs à 0
+    let lo = 1e-4, hi = 15;
+    for (let i = 0; i < 60; i++) { const mid = (lo + hi) / 2; if (m(mid) < target) lo = mid; else hi = mid; }
+    const mu = (lo + hi) / 2, z = 1 - Math.exp(-mu), p = [pi0];
+    for (let k = 1; k <= MAXG; k++) p[k] = (1 - pi0) * Math.exp(k * Math.log(mu) - mu - LOGF[k]) / z;
+    return p;
+  }
   function outer(pa, pb) { return pa.map(a => pb.map(b => a * b)); }
   function normalize(M) {
     let s = 0; M.forEach(r => r.forEach(v => { s += v; }));
@@ -80,6 +131,7 @@
     const t = T => ({
       mp: T.mp, gfpm: T.gf / T.mp, gapm: T.ga / T.mp,
       ppg: (3 * T.w + T.d) / T.mp,
+      dr: T.d / T.mp,
       fs: ewma(T.last.map(m => m[0])), fc: ewma(T.last.map(m => m[1])),
       ls: T.last.map(m => m[0]), lc: T.last.map(m => m[1])
     });
@@ -110,16 +162,16 @@
       }
     },
     {
-      id: 'poisson', name: 'Poisson (Maher)', weight: 0.8,
-      desc: 'Force d\'attaque × faiblesse défensive adverse, sur toute la saison.',
+      id: 'weibull', name: 'Weibull count (Boshnakov)', weight: 1.1,
+      desc: 'Remplace le Poisson simple : le temps entre deux buts suit une loi de Weibull au lieu d\'être « sans mémoire ». Mieux calibré que Poisson dans les études (Boshnakov, Kharrat & McHale 2017).',
       run: P => {
-        const lA = clamp(P.seasonA * P.hA, 0.08, 7), lB = clamp(P.seasonB * P.hB, 0.08, 7);
-        return { M: outer(poisson(lA), poisson(lB)), lA, lB };
+        const shape = (own, opp) => { const s = own.concat(opp), m = mean(s), v = variance(s); const est = v < 0.01 ? 1.25 : clamp(Math.sqrt(m / v), 0.8, 1.25); return clamp(0.5 * 1.08 + 0.5 * est, 0.85, 1.2); };
+        return { M: outer(weibullCount(P.lA, shape(P.a.ls, P.b.lc)), weibullCount(P.lB, shape(P.b.ls, P.a.lc))), lA: P.lA, lB: P.lB };
       }
     },
     {
       id: 'dc', name: 'Dixon-Coles', weight: 1.2,
-      desc: 'Poisson corrigé sur les petits scores (0-0, 1-0, 0-1, 1-1), saison + forme.',
+      desc: 'La référence des bookmakers : Poisson corrigé sur les petits scores (0-0, 1-0, 0-1, 1-1).',
       run: P => {
         const { lA, lB } = P, rho = clamp(-0.13, -1 / Math.max(lA * lB, 1e-6), 1);
         const M = outer(poisson(lA), poisson(lB));
@@ -129,8 +181,8 @@
       }
     },
     {
-      id: 'bivar', name: 'Poisson bivariée', weight: 1,
-      desc: 'Karlis-Ntzoufras : les buts des deux équipes sont corrélés (matchs ouverts / fermés).',
+      id: 'bivar', name: 'Poisson bivariée calibrée sur les nuls', weight: 1.1,
+      desc: 'Karlis-Ntzoufras : buts des deux équipes corrélés, puis la diagonale (nuls) est recalée sur le vrai taux de nuls des deux équipes dans la saison.',
       run: P => {
         const l3 = Math.min(0.15, 0.3 * Math.min(P.lA, P.lB));
         const l1 = P.lA - l3, l2 = P.lB - l3, M = [];
@@ -144,24 +196,24 @@
             M[x][y] = Math.exp(-(l1 + l2 + l3) + x * Math.log(l1) - LOGF[x] + y * Math.log(l2) - LOGF[y]) * s;
           }
         }
-        return { M: normalize(M), lA: P.lA, lB: P.lB };
+        const N = normalize(M);
+        let d0 = 0; for (let i = 0; i <= MAXG; i++) d0 += N[i][i];
+        const n = (P.a.mp + P.b.mp) / 2, k = P.rngMode ? 12 : 8;
+        const t = clamp((n * (P.a.dr + P.b.dr) / 2 + k * d0) / (n + k), 0.05, 0.6);
+        return { M: N.map((r, i) => r.map((v, j) => v * (i === j ? t / d0 : (1 - t) / (1 - d0)))), lA: P.lA, lB: P.lB };
       }
     },
     {
-      id: 'nb', name: 'Binomiale négative', weight: 1.2,
-      desc: 'Variance > moyenne : queues épaisses, capte les cartons (4-0, 5-0…) observés dans la forme.',
+      id: 'nb', name: 'Binomiale négative', weight: 1.1,
+      desc: 'Variance > moyenne : queues épaisses, capte les cartons (4-0, 5-0…) quand les équipes sont irrégulières.',
       run: P => {
-        const disp = (own, opp) => {
-          const s = own.concat(opp), m = mean(s), v = variance(s);
-          return v > m + 0.05 ? clamp(m * m / (v - m), 1.5, 40) : 40;
-        };
-        const rA = disp(P.a.ls, P.b.lc), rB = disp(P.b.ls, P.a.lc);
+        const rA = nbDisp(P.a.ls, P.b.lc), rB = nbDisp(P.b.ls, P.a.lc);
         return { M: outer(negbin(P.lA, rA), negbin(P.lB, rB)), lA: P.lA, lB: P.lB };
       }
     },
     {
-      id: 'com', name: 'Conway-Maxwell-Poisson', weight: 1,
-      desc: 'Dispersion libre : s\'adapte aux équipes très régulières ou très irrégulières.',
+      id: 'com', name: 'Conway-Maxwell-Poisson', weight: 0.9,
+      desc: 'Dispersion libre : s\'adapte aux équipes très régulières (scores serrés) ou très irrégulières.',
       run: P => {
         const nu = (own, opp) => { const s = own.concat(opp), m = mean(s), v = variance(s); return v < 0.01 ? 1.4 : clamp(m / v, 0.6, 1.4); };
         return { M: outer(comPoisson(P.lA, nu(P.a.ls, P.b.lc)), comPoisson(P.lB, nu(P.b.ls, P.a.lc))), lA: P.lA, lB: P.lB };
@@ -169,7 +221,7 @@
     },
     {
       id: 'bayes', name: 'Gamma-Poisson bayésien', weight: 1.2,
-      desc: 'La saison sert d\'a priori, les 5 derniers matchs le mettent à jour ; tient compte de l\'incertitude.',
+      desc: 'La saison sert d\'a priori, les 5 derniers matchs la mettent à jour ; l\'incertitude due au petit nombre de matchs est intégrée.',
       run: P => {
         const n0 = 8, post = (season, own, opp, h) => {
           const a = season * n0 + sum(own.map((v, i) => (v + opp[i]) / 2)), b = n0 + own.length;
@@ -180,29 +232,31 @@
       }
     },
     {
-      id: 'form', name: 'Forme pondérée (EWMA)', weight: 0.9, rngWeight: 0.2,
-      desc: 'Seulement les 5 derniers matchs, le plus récent compte le plus.',
+      id: 'copula', name: 'Copule de Frank', weight: 1,
+      desc: 'Remplace la forme simple : deux lois binomiales négatives (saison + forme) liées par une copule de Frank, qui gère la dépendance entre les buts des deux équipes (McHale & Scarf 2011).',
       run: P => {
-        const lA = clamp(P.formA * P.hA, 0.08, 7), lB = clamp(P.formB * P.hB, 0.08, 7);
-        return { M: outer(poisson(lA), poisson(lB)), lA, lB };
+        const fw = P.rngMode ? 0.15 : 0.5;
+        const mA = clamp(((1 - fw) * P.seasonA + fw * P.formA) * P.hA, 0.08, 7), mB = clamp(((1 - fw) * P.seasonB + fw * P.formB) * P.hB, 0.08, 7);
+        return { M: frank(negbin(mA, nbDisp(P.a.ls, P.b.lc)), negbin(mB, nbDisp(P.b.ls, P.a.lc)), 0.9), lA: mA, lB: mB };
       }
     },
     {
-      id: 'sup', name: 'Supériorité / total', weight: 1, rngWeight: 0.8,
-      desc: 'Écart attendu (points, différence de buts, forme) + total de buts, puis répartition.',
+      id: 'hurdle', name: 'Hurdle Poisson (zéro séparé)', weight: 1,
+      desc: 'Remplace « supériorité » : la probabilité de ne pas marquer est estimée à part (matchs sans but marqué de l\'équipe, clean sheets de l\'adversaire), puis le nombre de buts quand elle marque.',
       run: P => {
-        const dGD = (P.a.gfpm - P.a.gapm) - (P.b.gfpm - P.b.gapm);
-        const dF = (P.a.fs - P.a.fc) - (P.b.fs - P.b.fc);
-        let S = 0.6 * (0.5 * dGD + 0.3 * (P.a.ppg - P.b.ppg) + 0.2 * dF);
-        if (P.venue === 'A') S += 0.3; else if (P.venue === 'B') S -= 0.3;
-        const T = P.lA + P.lB;
-        const lA = clamp((T + S) / 2, 0.1, T - 0.1), lB = Math.max(T - lA, 0.1);
-        return { M: outer(poisson(lA), poisson(lB)), lA, lB };
+        const k = P.rngMode ? 10 : 5;
+        const zeros = a => a.filter(v => v === 0).length;
+        const h = (lam, own, opp) => {
+          const obs = (zeros(own) + zeros(opp)) / (own.length + opp.length);
+          const pi0 = clamp((5 * obs + k * Math.exp(-lam)) / (5 + k), 0.02, 0.9);
+          return hurdle(lam, pi0);
+        };
+        return { M: outer(h(P.lA, P.a.ls, P.b.lc), h(P.lB, P.b.ls, P.a.lc)), lA: P.lA, lB: P.lB };
       }
     },
     {
-      id: 'mix', name: 'Mélange empirique', weight: 1, rngWeight: 0.5,
-      desc: 'Chaque score récent (marqués et encaissés par l\'adversaire) devient un scénario possible.',
+      id: 'mix', name: 'Mélange empirique', weight: 0.8, rngWeight: 0.4,
+      desc: 'Chaque score récent (marqués, et encaissés par l\'adversaire) devient un scénario possible : le seul modèle qui « copie » directement les scores vus.',
       run: P => {
         const build = (own, opp, base) => {
           const vals = own.concat(opp), w = W5.concat(W5);
@@ -212,8 +266,8 @@
       }
     },
     {
-      id: 'mc', name: 'Monte-Carlo (scénario de match)', weight: 1.1, rngWeight: 0.5,
-      desc: '40 000 matchs simulés par tranches de 15 min, avec incertitude sur la force et effet du score (l\'équipe menée pousse).',
+      id: 'mc', name: 'Dixon-Robinson (Monte-Carlo)', weight: 1, rngWeight: 0.4,
+      desc: '40 000 matchs simulés minute par tranche de 15 min : l\'intensité de chaque équipe change selon le score (l\'équipe menée pousse) et la force a sa propre incertitude.',
       run: P => {
         const N = 40000, r = rng(Math.round(P.lA * 1e4) * 31 + Math.round(P.lB * 1e4)), k = 6 + Math.min(P.a.mp + P.b.mp, 60) / 4;
         const M = Array.from({ length: MAXG + 1 }, () => new Array(MAXG + 1).fill(0));
