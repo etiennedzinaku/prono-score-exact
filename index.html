@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prono score exact</title>
+<meta name="claude:search" content="Outil de pronostic de football, réel ou FIFA virtuel (RNG), qui prédit le score exact d'un match à partir des statistiques de saison et des cinq derniers matchs de deux équipes. On saisit victoires, nuls, défaites, buts marqués et encaissés, puis dix modèles statistiques (Poisson, Dixon-Coles, binomiale négative, Monte-Carlo…) sont combinés pour donner les trois scores les plus probables, les probabilités 1N2 et une grille de tous les scores. Thème terrain vert et tableau d'affichage.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;800&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <h1>Prono score exact</h1>
+    <p>Saisissez la saison et les 5 derniers matchs des deux équipes : 10 modèles statistiques (11 en mode FIFA virtuel, avec un modèle RNG dédié) votent pour le score exact.</p>
+  </div>
+</header>
+
+<main class="wrap">
+  <form id="f" novalidate>
+    <div class="teams">
+      <fieldset class="team" data-t="A"></fieldset>
+      <div class="vs">VS</div>
+      <fieldset class="team" data-t="B"></fieldset>
+    </div>
+
+    <div class="bar">
+      <label class="venue">Type de match
+        <select id="mode">
+          <option value="rng">FIFA virtuel (RNG)</option>
+          <option value="real">Match réel</option>
+        </select>
+      </label>
+      <label class="venue">Terrain
+        <select id="venue">
+          <option value="N">Neutre / ne pas tenir compte</option>
+          <option value="A">L'équipe A reçoit</option>
+          <option value="B">L'équipe B reçoit</option>
+        </select>
+      </label>
+      <div class="actions">
+        <button type="button" id="demo" class="ghost">Exemple</button>
+        <button type="button" id="reset" class="ghost">Vider</button>
+        <button type="submit" class="go">Prédire le score</button>
+      </div>
+    </div>
+    <p id="err" class="err" role="alert"></p>
+  </form>
+
+  <section id="out" hidden>
+    <div class="board">
+      <div class="board-head"><span id="nA">A</span><span id="nB">B</span></div>
+      <div id="top3" class="top3"></div>
+      <p class="note" id="bigline"></p>
+    </div>
+
+    <h2>Probabilités du match</h2>
+    <div id="mk" class="mk"></div>
+
+    <h2>Ce que dit chaque modèle</h2>
+    <div class="scroll"><table class="stack" id="models">
+      <thead><tr><th>Modèle</th><th>Buts attendus</th><th>1er</th><th>2e</th><th>3e</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+
+    <h2>Grille de tous les scores (consensus)</h2>
+    <p class="note">Ligne = buts de <b class="nA">A</b>, colonne = buts de <b class="nB">B</b>. Plus la case est foncée, plus le score est probable.</p>
+    <div class="scroll"><table id="grid" class="grid"></table></div>
+
+    <details class="how">
+      <summary>Comment ça marche, et à quoi s'attendre</summary>
+      <p>Chaque modèle calcule une probabilité pour tous les scores de 0-0 à 10-10. Les grilles des modèles sont moyennées (les modèles les plus fiables en général, Dixon-Coles, binomiale négative et bayésien, pèsent un peu plus). Les 3 scores du tableau d'affichage sont les plus probables de cette moyenne. « Votes » indique combien de modèles ont ce score dans leur propre top 3.</p>
+      <p>Les gros scores comme 5-0 sortent dans le top 3 quand les chiffres le justifient : une attaque très prolifique face à une défense qui prend beaucoup de buts. Sinon ils restent visibles dans la grille et dans la ligne « score fleuve ».</p>
+      <p><b>Mode FIFA virtuel (RNG).</b> Les matchs sont tirés au sort par un générateur, selon la force des équipes. Chaque match est donc indépendant : une équipe qui vient de perdre n'est pas « due » pour gagner, et une série ne veut rien dire. Dans ce mode, un 11e modèle « Tirage RNG » estime les probabilités du générateur à partir de toute la saison et pèse le plus lourd. La forme récente et l'effet du score comptent beaucoup moins. Plus il y a de matchs dans la saison, plus l'estimation colle au générateur. Mais aucun calcul ne peut deviner le prochain tirage.</p>
+      <p>Soyons honnêtes : aucun modèle ne trouve le score exact à coup sûr. Même les meilleurs modèles professionnels placent le bon score dans leur top 3 environ une fois sur trois. Plus les équipes ont joué de matchs, plus l'estimation est stable.</p>
+    </details>
+  </section>
+</main>
+
+<footer class="wrap foot">Tout est calculé dans votre navigateur, rien n'est envoyé. Vos dernières saisies sont gardées sur cet appareil.</footer>
+
+<script src="models.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
